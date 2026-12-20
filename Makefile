@@ -34,6 +34,9 @@ lint:
 	SPDK=$(SPDK) PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cargo fmt -- --check
 	SPDK=$(SPDK) PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cargo clippy --locked --all --all-targets --tests -- -D warnings
 
+test: all
+	SPDK=$(SPDK) PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cargo test
+
 test-build: build-test-spdk cargo-build-debug
 
 # check-spdk: checks if SPDK build outputs look present; if not, invoke spdk
