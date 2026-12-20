@@ -5,6 +5,7 @@ members = [
     "ironspdk",
     "examples/raid1",
     "examples/raid5",
+    "examples/spsc_pingpong",
 ]
 
 [workspace.dependencies]
@@ -15,4 +16,6 @@ ironspdk-sys = { version = "0.2.7", path = "ironspdk-sys" }
 [profile.release.package.raid1]
 debug = 2
 [profile.release.package.raid5]
+debug = 2
+[profile.release.package.spsc_pingpong]
 debug = 2
