@@ -79,6 +79,7 @@ mod app;
 pub use app::*;
 use ironspdk_sys::ffi as c;
 pub mod rpc;
+pub mod spsc;
 
 static BDEV_REGISTRY: OnceLock<Mutex<HashMap<String, BdevHandle>>> = OnceLock::new();
 static TCB_REGISTRY: OnceLock<RwLock<HashMap<ThreadKey, TcbPtr>>> = OnceLock::new();
@@ -1170,6 +1171,42 @@ impl<T: ?Sized> SendPtr<T> {
     }
 }
 
+/// A `Box` pointer used to transfer ownership between SPDK threads.
+///
+/// The poster and the message handler must each call [`OwnPtr::into_box`]
+/// only on their respective failure or success path. Although the pointer
+/// is `Copy`, only one path may consume it.
+pub(crate) struct OwnPtr<T> {
+    ptr: *mut T,
+}
+
+// SAFETY: ownership moves between threads, with no concurrent access.
+// SPDK message delivery synchronizes the handoff.
+unsafe impl<T: Send> Send for OwnPtr<T> {}
+
+impl<T> Copy for OwnPtr<T> {}
+
+impl<T> Clone for OwnPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> OwnPtr<T> {
+    pub(crate) fn from_box(b: Box<T>) -> Self {
+        Self {
+            ptr: Box::into_raw(b),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The caller must own the pointee and consume this pointer only once.
+    pub(crate) unsafe fn into_box(self) -> Box<T> {
+        unsafe { Box::from_raw(self.ptr) }
+    }
+}
+
 /// A Rust implementation of an SPDK block device.
 ///
 /// Implement this trait to expose a Rust object as an SPDK bdev. The
@@ -1583,6 +1620,60 @@ pub fn thread_id() -> u64 {
     SpdkThread::current().id()
 }
 
+/// Why [`SpdkThread::try_spawn`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrySpawnErrorKind {
+    /// The destination SPDK thread has exited.
+    ThreadExited,
+    /// `spdk_thread_send_msg` returned an error. Supported SPDK versions
+    /// treat message allocation and enqueue failures as fatal.
+    Failed(i32),
+}
+
+/// An undelivered future factory and the reason posting it failed.
+pub struct TrySpawnError<MakeFut> {
+    make: MakeFut,
+    kind: TrySpawnErrorKind,
+}
+
+impl<MakeFut> TrySpawnError<MakeFut> {
+    pub fn kind(&self) -> TrySpawnErrorKind {
+        self.kind
+    }
+
+    pub fn is_thread_exited(&self) -> bool {
+        self.kind == TrySpawnErrorKind::ThreadExited
+    }
+
+    /// Recovers the future factory.
+    pub fn into_make(self) -> MakeFut {
+        self.make
+    }
+}
+
+impl<MakeFut> std::fmt::Debug for TrySpawnError<MakeFut> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrySpawnError")
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl<MakeFut> std::fmt::Display for TrySpawnError<MakeFut> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            TrySpawnErrorKind::ThreadExited => {
+                write!(f, "destination SPDK thread has exited")
+            }
+            TrySpawnErrorKind::Failed(rc) => {
+                write!(f, "spdk_thread_send_msg failed: {}", rc)
+            }
+        }
+    }
+}
+
+impl<MakeFut> std::error::Error for TrySpawnError<MakeFut> {}
+
 impl SpdkThread {
     /// Returns the current SPDK thread.
     ///
@@ -1650,25 +1741,37 @@ impl SpdkThread {
         unsafe { c::spdk_thread_get_id(self.raw.as_ptr()) }
     }
 
-    fn send_msg<F>(&self, f: F)
+    fn try_send_raw<F>(&self, f: F, trampoline: extern "C" fn(*mut c_void)) -> Result<(), (F, i32)>
     where
-        F: FnOnce() + 'static,
+        F: Send + 'static,
     {
-        // One monomorphized trampoline per concrete closure type.
+        let raw = Box::into_raw(Box::new(f));
+        let rc = unsafe { c::spdk_thread_send_msg(self.raw.as_ptr(), Some(trampoline), raw as _) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            // SPDK did not accept the message, so the trampoline cannot run.
+            Err((*unsafe { Box::from_raw(raw) }, rc))
+        }
+    }
+
+    fn try_send_msg<F>(&self, f: F) -> Result<(), (F, i32)>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         extern "C" fn trampoline<F: FnOnce()>(ctx: *mut c_void) {
             let f = unsafe { Box::from_raw(ctx as *mut F) };
             f();
         }
 
-        // Single allocation, thin pointer — no dyn, no vtable, no second box.
-        let ctx = Box::into_raw(Box::new(f));
+        self.try_send_raw(f, trampoline::<F>)
+    }
 
-        let rc = unsafe {
-            c::spdk_thread_send_msg(self.raw.as_ptr(), Some(trampoline::<F>), ctx as *mut c_void)
-        };
-        if rc != 0 {
-            // Reclaim the box so the failure path doesn't leak it.
-            drop(unsafe { Box::from_raw(ctx) });
+    fn send_msg<F>(&self, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if let Err((_, rc)) = self.try_send_msg(f) {
             panic!("spdk_thread_send_msg failed: {}", rc);
         }
     }
@@ -1713,11 +1816,42 @@ impl SpdkThread {
         MakeFut: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + 'static,
     {
-        self.send_msg(move || {
-            let tcb = Tcb::current();
-            let fut = make();
-            tcb.spawn(fut);
-        });
+        if let Err(e) = self.try_spawn(make) {
+            panic!("failed to spawn on SPDK thread {}: {}", self.id(), e);
+        }
+    }
+
+    /// Tries to spawn a future on this SPDK thread.
+    ///
+    /// On failure, returns the future factory. Thread-affinity rules are the
+    /// same as for [`SpdkThread::spawn`]. Quiesce traffic to a thread before
+    /// requesting its exit; posting to an exited thread is fatal in SPDK.
+    pub fn try_spawn<MakeFut, Fut>(&self, make: MakeFut) -> Result<(), TrySpawnError<MakeFut>>
+    where
+        MakeFut: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        extern "C" fn trampoline<MakeFut, Fut>(ctx: *mut c_void)
+        where
+            MakeFut: FnOnce() -> Fut,
+            Fut: Future<Output = ()> + 'static,
+        {
+            let make = unsafe { Box::from_raw(ctx as *mut MakeFut) };
+            Tcb::current().spawn(make());
+        }
+
+        if self.is_exited() {
+            return Err(TrySpawnError {
+                make,
+                kind: TrySpawnErrorKind::ThreadExited,
+            });
+        }
+
+        self.try_send_raw(make, trampoline::<MakeFut, Fut>)
+            .map_err(|(make, rc)| TrySpawnError {
+                make,
+                kind: TrySpawnErrorKind::Failed(rc),
+            })
     }
 
     /// Spawns a future immediately on the current SPDK thread.
@@ -1757,6 +1891,23 @@ impl SpdkThread {
 
 pub const TLS_SLOTS: usize = 4;
 
+/// TLS slot reserved for [`spsc`] channels. User code has three slots.
+///
+/// # Compatibility
+///
+/// This reservation requires the 0.3.0 release. Users of `TlsKey::new(3)`
+/// must choose another slot or use [`TlsKey::alloc`].
+pub const SPSC_TLS_SLOT: usize = TLS_SLOTS - 1;
+
+// A module-level counter is shared by all TlsKey<T> instantiations.
+static TLS_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn tls_alloc_slot(next: &AtomicUsize) -> usize {
+    let slot = next.fetch_add(1, Ordering::Relaxed);
+    assert!(slot < SPSC_TLS_SLOT, "out of TLS slots");
+    slot
+}
+
 /// SPDK TLS interface
 ///
 /// It introduces SPDK TLS (which is not present in native SPDK)
@@ -1765,6 +1916,9 @@ pub const TLS_SLOTS: usize = 4;
 /// to current SPDK thread only and live while it lives.
 /// SPDK TLS is cheap: takes one cache line of memory and
 /// O(1) of time at loading/storing.
+///
+/// Slot [`SPSC_TLS_SLOT`] is reserved by the ironspdk runtime for
+/// [`spsc`] channels and is unavailable for user keys.
 ///
 /// # SAFETY
 ///
@@ -1818,7 +1972,25 @@ impl<T: 'static> Copy for TlsKey<T> {}
 impl<T: 'static> TlsKey<T> {
     /// Const constructor for `static` declarations.
     /// The caller picks the index explicitly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is out of bounds or equals [`SPSC_TLS_SLOT`], which
+    /// is reserved by the ironspdk runtime.
     pub const fn new(slot: usize) -> Self {
+        assert!(slot < TLS_SLOTS, "TLS slot index out of bounds");
+        assert!(
+            slot != SPSC_TLS_SLOT,
+            "TLS slot is reserved by the ironspdk runtime"
+        );
+        Self {
+            slot,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Const constructor for slots reserved by the ironspdk runtime itself.
+    pub(crate) const fn new_reserved(slot: usize) -> Self {
         assert!(slot < TLS_SLOTS, "TLS slot index out of bounds");
         Self {
             slot,
@@ -1826,13 +1998,17 @@ impl<T: 'static> TlsKey<T> {
         }
     }
 
-    /// Dynamic allocator for non-static use
+    /// Allocates a user slot, excluding [`SPSC_TLS_SLOT`].
+    ///
+    /// Explicit slots chosen with [`TlsKey::new`] are invisible to this
+    /// allocator. Do not mix both forms for the same slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics when all user slots are allocated.
     pub fn alloc() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
-        assert!(slot < TLS_SLOTS, "out of TLS slots");
         Self {
-            slot,
+            slot: tls_alloc_slot(&TLS_NEXT),
             _marker: PhantomData,
         }
     }
@@ -1854,6 +2030,24 @@ impl<T: 'static> TlsKey<T> {
 
     pub fn clear(&self) {
         Tcb::current().tls.clear_slot(self.slot);
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[test]
+    fn alloc_accounts_for_reserved_slot() {
+        let next = AtomicUsize::new(0);
+        let slots: Vec<_> = (0..SPSC_TLS_SLOT).map(|_| tls_alloc_slot(&next)).collect();
+        assert_eq!(slots, [0, 1, 2]);
+        assert!(std::panic::catch_unwind(|| tls_alloc_slot(&next)).is_err());
+    }
+
+    #[test]
+    fn new_rejects_reserved_slot() {
+        assert!(std::panic::catch_unwind(|| TlsKey::<u8>::new(SPSC_TLS_SLOT)).is_err());
     }
 }
 
