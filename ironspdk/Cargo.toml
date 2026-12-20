@@ -7,14 +7,15 @@ repository = "https://github.com/ironspdk/ironspdk"
 description = "ironspdk (Rust runtime for SPDK)"
 edition = "2024"
 
+[build-dependencies]
+ironspdk-sys.workspace = true
+
 [dependencies]
 ctor = "0.6.3"
-env_logger = "0.11.8"
 ironspdk-sys.workspace = true
 log = "0.4.29"
 num_enum = "0.7.5"
 parking_lot = "0.12.5"
 paste = "1.0.15"
-serde_json = "1.0.149"
 smallvec = "1.15.2"
 thiserror = "2.0.17"
