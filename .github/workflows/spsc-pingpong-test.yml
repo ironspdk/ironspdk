@@ -1,0 +1,82 @@
+name: SPSC ping-pong test
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - master
+      - dev
+  push:
+    branches:
+      - master
+      - dev
+
+jobs:
+  spsc-pingpong-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            clang \
+            libclang-dev \
+            libaio-dev \
+            liburing-dev \
+            libnuma-dev \
+            uuid-dev \
+            libssl-dev \
+            libkeyutils-dev \
+            libfuse3-dev \
+            liblz4-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: |
+          SPDK=./extern/spdk
+          sudo $SPDK/scripts/pkgdep.sh
+          make test-build
+
+      - name: Run ping-pong
+        run: |
+          sudo RUST_LOG=info ./target/debug/spsc_pingpong \
+            --no-huge -s 8192 -m 0x3 --base 0x100000000 \
+            > spsc.log 2>&1 &
+          echo $! > spsc.pid
+          for i in $(seq 1 60); do
+            if grep -q "app: channels closed" spsc.log && \
+               grep -q "worker: channels closed" spsc.log; then
+              break
+            fi
+            if ! sudo kill -0 $(cat spsc.pid) 2>/dev/null; then
+              echo "spsc_pingpong exited early"
+              exit 1
+            fi
+            sleep 1
+          done
+          test "$(grep -c 'app: pong ' spsc.log)" -eq 16
+          grep -q "app: channels closed" spsc.log
+          grep -q "worker: channels closed" spsc.log
+          if grep -E "send failed|setup failed|closed early|panicked" spsc.log; then
+            exit 1
+          fi
+
+      - name: Shutdown
+        if: always()
+        run: |
+          if [ -f spsc.pid ]; then
+            sudo kill $(cat spsc.pid) || true
+          fi
+          if [ -f spsc.log ]; then
+            cat spsc.log
+          fi
