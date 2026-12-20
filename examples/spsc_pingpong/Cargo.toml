@@ -1,6 +1,6 @@
 [package]
 name = "spsc_pingpong"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0 OR BSD-3-Clause"
 description = "ironspdk SPSC channel ping-pong example"
@@ -10,7 +10,7 @@ description = "ironspdk SPSC channel ping-pong example"
 # NOTE! This is specific to workspace example, so local paths are used.
 
 # In your projects, you should write here:
-#    ironspdk-sys = "0.2"
+#    ironspdk-sys = "0.3"
 
 ironspdk-sys = { path = "../../ironspdk-sys" }
 
@@ -19,8 +19,8 @@ env_logger = "0.11.8"
 log = "0.4.29"
 
 # In your projects, you should write here:
-#    ironspdk-sys = "0.2"
-#    ironspdk = "0.2"
+#    ironspdk-sys = "0.3"
+#    ironspdk = "0.3"
 
 ironspdk-sys = { path = "../../ironspdk-sys" }
 ironspdk = { path = "../../ironspdk" }
