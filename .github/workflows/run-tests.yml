@@ -46,3 +46,20 @@ jobs:
           SPDK=./extern/spdk
           sudo $SPDK/scripts/pkgdep.sh
           make test
+
+  docsrs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Build documentation without SPDK
+        run: |
+          env -u SPDK -u PKG_CONFIG_PATH \
+            DOCS_RS=1 \
+            RUSTDOCFLAGS="-D warnings --cfg docsrs" \
+            cargo rustdoc --locked -p ironspdk --lib
