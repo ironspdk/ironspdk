@@ -95,11 +95,11 @@ Add to your `Cargo.toml`:
 ```toml
 [build-dependencies]
 cc = "1.2.56"
-ironspdk-sys = "0.2"
+ironspdk-sys = "0.3"
 
 [dependencies]
-ironspdk-sys = "0.2"
-ironspdk = "0.2"
+ironspdk-sys = "0.3"
+ironspdk = "0.3"
 ```
 
 ### Create a Simple Block Device
