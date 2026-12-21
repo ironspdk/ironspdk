@@ -11,7 +11,7 @@ export SPDK PKG_CONFIG_PATH
 # Number of parallel jobs for make
 NPROC := $(shell nproc 2>/dev/null || echo 1)
 
-.PHONY: all release spdk check-spdk clean distclean
+.PHONY: all release spdk check-spdk clean distclean docsrs
 
 # Default target: ensure SPDK built (if needed), then build the crate
 all: check-spdk cargo-build-debug
@@ -33,6 +33,13 @@ lint:
 	SPDK=$(SPDK) PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cargo test --locked --doc --workspace
 	SPDK=$(SPDK) PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cargo fmt -- --check
 	SPDK=$(SPDK) PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cargo clippy --locked --all --all-targets --tests -- -D warnings
+
+docsrs:
+	env -u SPDK -u PKG_CONFIG_PATH \
+		DOCS_RS=1 \
+		CARGO_TARGET_DIR="$(CURDIR)/target/docsrs-check" \
+		RUSTDOCFLAGS="-D warnings --cfg docsrs" \
+		cargo rustdoc --locked -p ironspdk --lib
 
 test: all
 	SPDK=$(SPDK) PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cargo test
